@@ -1171,8 +1171,10 @@ class GetEntitySetFilterChainable:
         FirstName__contains='Tim'
         Age__gt=56
         Age__gte=6
+        Age__ge=6
         Age__lt=78
         Age__lte=90
+        Age__le=90
         Age__range=(5,9)
         FirstName__in=['Tim', 'Bob', 'Sam']
         FirstName__startswith='Tim'
@@ -1186,8 +1188,10 @@ class GetEntitySetFilterChainable:
         'endswith',
         'lt',
         'lte',
+        'le',
         'gt',
         'gte',
+        'ge',
         'contains',
         'range',
         'in',
@@ -1195,10 +1199,11 @@ class GetEntitySetFilterChainable:
         'eq'
     ]
 
-    def __init__(self, entity_type, filter_expressions, exprs):
+    def __init__(self, entity_type, filter_expressions, exprs, group=False):
         self._entity_type = entity_type
         self._filter_expressions = filter_expressions
         self._expressions = exprs
+        self._group = group
 
     @property
     def expressions(self):
@@ -1218,12 +1223,23 @@ class GetEntitySetFilterChainable:
         filter_expressions = [self._decode_expression(expr, val) for expr, val in filter_expression.expressions]
         return self._combine_expressions(filter_expressions)
 
+    def _decode_grouped_query_object(self, expr):
+        """Preserve every right-hand subtree in an opt-in grouped expression."""
+        lhs = self._decode_and_combine_filter_expression(expr)
+        if expr.other is None:
+            return lhs
+        rhs = self._decode_grouped_query_object(expr.other)
+        return f'({lhs}) {expr.operator} ({rhs})'
+
     def _process_query_objects(self):
         """Processes FilterExpression objects to OData lookups"""
 
         filter_expressions = []
 
         for expr in self._filter_expressions:
+            if self._group:
+                filter_expressions.append(self._decode_grouped_query_object(expr))
+                continue
             lhs_expressions = self._decode_and_combine_filter_expression(expr)
 
             if expr.other is not None:
@@ -1263,6 +1279,8 @@ class GetEntitySetFilterChainable:
         return expression
 
     def _combine_expressions(self, expressions):
+        if self._group and len(expressions) > 1:
+            expressions = [f'({expression})' for expression in expressions]
         return ' and '.join(expressions)
 
     # pylint: disable=too-many-return-statements
@@ -1275,9 +1293,11 @@ class GetEntitySetFilterChainable:
         match operator:
             case 'lt':
                 return f'{field_name} lt {value}'
-            case 'lte':
+            # 'lte' / 'gte' are the Django-style lookup names (#113), not OData
+            # operators; 'le' / 'ge' are the OData names. Both emit the OData operator.
+            case 'lte' | 'le':
                 return f'{field_name} le {value}'
-            case 'gte':
+            case 'gte' | 'ge':
                 return f'{field_name} ge {value}'
             case 'gt':
                 return f'{field_name} gt {value}'
@@ -1296,7 +1316,7 @@ class GetEntitySetFilterChainable:
                     raise ValueError('Only two items can be passed in a range.')
                 low_bound = target_field.to_literal(value[0])
                 high_bound = target_field.to_literal(value[1])
-                return f'{field_name} gte {low_bound} and {field_name} lte {high_bound}'
+                return f'{field_name} ge {low_bound} and {field_name} le {high_bound}'
             case 'in':
                 literal_values = (f'{field_name} eq {target_field.to_literal(item)}' for item in value)
                 return ' or '.join(literal_values)
@@ -1324,16 +1344,24 @@ class GetEntitySetRequest(QueryRequest):
         proprty = self._entity_type.proprty(name)
         return GetEntitySetFilter(proprty)
 
-    def _set_filter(self, filter_val):
+    def _set_filter(self, filter_val, group=False):
+        if group:
+            if not filter_val:
+                return
+            filter_val = f'({filter_val})'
+            if self._filter:
+                self._filter = f'({self._filter})'
         filter_text = self._filter + ' and ' if self._filter else ''
         filter_text += filter_val
         self._filter = filter_text
 
-    def filter(self, *args, **kwargs):
+    def filter(self, *args, group=False, **kwargs):
+        """Set filters, optionally grouping conditions before joining them with and."""
         if args and len(args) == 1 and isinstance(args[0], str):
-            self._filter = args[0]
+            self._filter = f'({args[0]})' if group and args[0] else args[0]
         else:
-            self._set_filter(str(GetEntitySetFilterChainable(self._entity_type, args, kwargs)))
+            self._set_filter(str(GetEntitySetFilterChainable(self._entity_type, args, kwargs, group=group)),
+                             group=group)
 
         return self
 
